@@ -1,0 +1,13 @@
+.tongyu-dock{position:fixed;right:24px;bottom:24px;z-index:1000;display:grid;gap:8px;justify-items:end;font-family:"Plus Jakarta Sans","PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif}
+.tongyu-dock button{position:relative;display:inline-flex;align-items:center;gap:8px;min-height:42px;padding:0 20px 0 16px;border:0;border-radius:999px;font-family:inherit;font-size:14.5px;font-weight:700;line-height:1;cursor:pointer;box-shadow:0 14px 34px rgba(12,29,64,.18)}
+.tongyu-dock button:focus-visible{outline:2.5px solid #3263ff;outline-offset:3px}
+.tongyu-dock button[aria-busy=true]{cursor:progress;opacity:.75}
+.tongyu-dock .dock-ai{color:#fff;background:linear-gradient(120deg,#3a6bff 0%,#6b5cff 52%,#8f5ff7 100%);box-shadow:0 16px 38px rgba(107,92,255,.38)}
+.tongyu-dock .dock-support{color:#0c1d40;background:#fff;border:1px solid #e4eaf5}
+.tongyu-dock svg{width:18px;height:18px;flex:none}
+.tongyu-dock .dock-spark{width:16px;height:16px;flex:none;background:#fff;-webkit-mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2c.6 4.9 2.6 7.9 9 9.9v.2c-6.4 2-8.4 5-9 9.9h-.2c-.6-4.9-2.6-7.9-9-9.9v-.2c6.4-2 8.4-5 9-9.9z'/%3E%3C/svg%3E") center / contain no-repeat;mask:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Cpath d='M12 2c.6 4.9 2.6 7.9 9 9.9v.2c-6.4 2-8.4 5-9 9.9h-.2c-.6-4.9-2.6-7.9-9-9.9v-.2c6.4-2 8.4-5 9-9.9z'/%3E%3C/svg%3E") center / contain no-repeat}
+.tongyu-dock .dock-badge{position:absolute;top:-6px;right:-4px;min-width:20px;height:20px;padding:0 6px;border-radius:999px;background:#ff4d4f;color:#fff;font-size:12px;font-weight:700;line-height:20px;text-align:center}
+.tongyu-toast{position:fixed;right:24px;bottom:136px;z-index:1001;max-width:min(320px,calc(100vw - 48px));padding:12px 16px;border-radius:12px;background:#0c1d40;color:#fff;font-family:"PingFang SC","Microsoft YaHei UI","Microsoft YaHei",sans-serif;font-size:14px;line-height:1.6;box-shadow:0 14px 34px rgba(12,29,64,.24)}
+html.tongyu-chat-open .tongyu-dock{display:none}
+@media(max-width:640px){.tongyu-dock{right:14px;bottom:16px}.tongyu-dock button{min-height:44px;padding:0 16px 0 13px;font-size:13.5px}.tongyu-toast{right:14px;bottom:128px;max-width:calc(100vw - 28px)}}
+@media print{.tongyu-dock,.tongyu-toast{display:none}}

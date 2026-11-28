@@ -1,0 +1,250 @@
+package server
+
+import (
+	"context"
+	"log/slog"
+	"net/http"
+	"os"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/tongyu/tongyu/internal/ai"
+	"github.com/tongyu/tongyu/internal/auth"
+	"github.com/tongyu/tongyu/internal/checkout"
+	"github.com/tongyu/tongyu/internal/config"
+	"github.com/tongyu/tongyu/internal/ratelimit"
+	"github.com/tongyu/tongyu/internal/realtime"
+	"github.com/tongyu/tongyu/internal/storage"
+	"github.com/tongyu/tongyu/internal/telegram"
+	"github.com/tongyu/tongyu/internal/webhook"
+)
+
+// API carries every dependency the HTTP layer needs. Handlers are grouped by
+// audience in widget.go (visitor), console.go (agent workbench), admin.go
+// (tenant management), platform.go (TongYu operations) and sockets.go.
+type API struct {
+	cfg        config.Config
+	db         *pgxpool.Pool
+	tokens     *auth.TokenService
+	authn      *auth.Authenticator
+	hub        *realtime.Hub
+	bus        *realtime.Bus
+	ai         *ai.Service
+	store      storage.Store
+	webhooks   *webhook.Dispatcher
+	telegram   *telegram.Bridge
+	checkout   *checkout.Client
+	widgetRate *ratelimit.Limiter
+	loginRate  *ratelimit.Limiter
+	uploadRate *ratelimit.Limiter
+	openRate   *ratelimit.Limiter
+	// aiAssistRate guards the paid assistant endpoints. It is separate from the
+	// other buckets because its purpose is cost control, not abuse control.
+	aiAssistRate *ratelimit.Limiter
+	logger       *slog.Logger
+	startedAt    time.Time
+	// 有新推送时立刻投递，不等下一次 3 秒扫描。
+	pushNudge chan struct{}
+}
+
+func New(cfg config.Config, db *pgxpool.Pool, logger *slog.Logger) (*API, error) {
+	store, err := storage.New(context.Background(), cfg.Storage)
+	if err != nil {
+		return nil, err
+	}
+	hub := realtime.NewHub(logger)
+	api := &API{
+		cfg:    cfg,
+		db:     db,
+		tokens: auth.NewTokenService(cfg.WidgetTokenKey, cfg.WidgetTokenTTL, cfg.AgentSessionTTL),
+		authn:  auth.NewAuthenticator(db),
+		hub:    hub,
+		bus:    realtime.NewBus(db, hub, logger),
+		ai: ai.NewService(db, ai.New(ai.Config{
+			Provider:    cfg.AI.Provider,
+			BaseURL:     cfg.AI.BaseURL,
+			APIKey:      cfg.AI.APIKey,
+			Model:       cfg.AI.Model,
+			Temperature: cfg.AI.Temperature,
+			MaxTokens:   cfg.AI.MaxTokens,
+			Timeout:     cfg.AI.TimeoutSeconds,
+		}), cfg.AI.ConfidenceThreshold).WithEmbeddings(
+			func() *ai.EmbeddingProvider {
+				if cfg.AI.EmbeddingProvider == "" || cfg.AI.APIKey == "" {
+					return nil
+				}
+				ep := ai.NewEmbeddingProvider(
+					cfg.AI.BaseURL,
+					cfg.AI.APIKey,
+					cfg.AI.EmbeddingModel,
+				)
+				if !ep.Available() {
+					return nil
+				}
+				return ep
+			}(),
+		).WithTools((func() []ai.Tool {
+			tmp := &API{cfg: cfg, db: db}
+			return tmp.initTools()
+		})()...),
+		store:        store,
+		webhooks:     webhook.NewDispatcher(db, cfg.Webhook.MaxAttempts, logger),
+		widgetRate:   ratelimit.New(cfg.RateLimit.WidgetPerMinute, cfg.RateLimit.WidgetBurst),
+		loginRate:    ratelimit.New(cfg.RateLimit.LoginPerMinute, cfg.RateLimit.LoginBurst),
+		uploadRate:   ratelimit.New(cfg.RateLimit.UploadPerMinute, cfg.RateLimit.UploadBurst),
+		openRate:     ratelimit.New(cfg.RateLimit.OpenPerMinute, cfg.RateLimit.OpenBurst),
+		aiAssistRate: ratelimit.New(cfg.RateLimit.AssistPerMinute, cfg.RateLimit.AssistBurst),
+		logger:       logger,
+		startedAt:    time.Now(),
+		pushNudge:    make(chan struct{}, 1),
+	}
+	api.telegram = telegram.NewBridge(telegram.BotCredentials{
+		Enabled:       cfg.Telegram.BotToken != "" && cfg.Telegram.ChatID != "",
+		BotToken:      cfg.Telegram.BotToken,
+		ChatID:        cfg.Telegram.ChatID,
+		WebhookSecret: cfg.Telegram.WebhookSecret,
+		UseWebhook:    cfg.Telegram.UseWebhook,
+		ForumTopics:   cfg.Telegram.ForumTopics,
+		Bidirectional: cfg.Edition != "lite",
+	}, api.handleTelegramReply, logger)
+	api.checkout = checkout.NewClient(checkout.Config{
+		BaseURL:         cfg.Checkout.BaseURL,
+		MerchantKey:     cfg.Checkout.MerchantKey,
+		MerchantSecret:  cfg.Checkout.MerchantSecret,
+		ProSourceURL:    cfg.Checkout.ProSourceURL,
+		StarterPriceUSD: cfg.Checkout.StarterPriceUSD,
+		GrowthPriceUSD:  cfg.Checkout.GrowthPriceUSD,
+		EntPriceUSD:     cfg.Checkout.EntPriceUSD,
+	})
+	return api, nil
+}
+
+// Run starts the background workers (event bus, webhook retries, retention) and
+// returns when ctx is cancelled.
+func (a *API) Run(ctx context.Context) {
+	go a.pushLoop(ctx)
+	go a.bus.Start(ctx)
+	go a.webhooks.Run(ctx)
+	go a.telegram.Run(ctx)
+	go a.retentionLoop(ctx)
+	go a.receptionLoop(ctx)
+	go a.idleCloseLoop(ctx)
+}
+
+func (a *API) Handler() http.Handler {
+	mux := http.NewServeMux()
+	a.registerSystem(mux)
+	a.registerDocs(mux)
+	a.registerStatic(mux)
+	a.registerWidget(mux)
+	a.registerConsole(mux)
+	a.registerNotifications(mux)
+	a.registerAdmin(mux)
+	a.registerPlatform(mux)
+	a.registerOpen(mux)
+	a.registerMarketplace(mux)
+	a.registerUploads(mux)
+	a.registerGroups(mux)
+	return chain(mux, a.logger, a.cfg.AllowedOrigins, a.bodyLimit, a.metrics)
+}
+
+// bodyLimit keeps large uploads from being buffered by every other endpoint.
+func (a *API) bodyLimit(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/uploads" {
+			// Endpoint-specific limits (uploads) apply instead; everything else
+			// is capped well below what any legitimate request needs.
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *API) retentionLoop(ctx context.Context) {
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := a.authn.DeleteExpiredSessions(ctx); err != nil && ctx.Err() == nil {
+				a.logger.Warn("session cleanup failed", "error", err)
+			}
+		}
+	}
+}
+
+func (a *API) registerSystem(mux *http.ServeMux) {
+	mux.HandleFunc("GET /health", a.health)
+	mux.HandleFunc("GET /ready", a.ready)
+	mux.HandleFunc("GET /api/v1/meta", a.meta)
+	mux.HandleFunc("GET /api/v1/checkout/plans", a.publicCheckoutPlans)
+	mux.HandleFunc("POST /api/v1/webhooks/checkout", a.checkoutWebhook)
+	mux.HandleFunc("POST /api/v1/integrations/telegram/webhook", a.telegramGlobalWebhook)
+	mux.HandleFunc("POST /api/v1/integrations/telegram/webhook/{tenantId}", a.telegramTenantWebhook)
+	a.registerMetrics(mux)
+}
+
+func (a *API) health(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if a.db.Ping(ctx) != nil {
+		fail(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	respond(w, 200, map[string]any{"status": "UP", "version": version, "uptimeSeconds": int(time.Since(a.startedAt).Seconds())})
+}
+
+func (a *API) ready(w http.ResponseWriter, r *http.Request) {
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	if a.db.Ping(ctx) != nil {
+		fail(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	respond(w, 200, map[string]any{
+		"status":              "READY",
+		"realtimeConnections": a.hub.Count(),
+		"maxWsConnections":    a.cfg.MaxWSConnections,
+		"dbMaxConns":          a.cfg.DatabaseMaxConns,
+		"storage":             a.cfg.Storage.Driver,
+		"ai":                  aiPublicLabel(a.ai.Available()),
+		"instance":            a.bus.InstanceID(),
+	})
+}
+
+// meta is public and lets the embed script discover features without an API key.
+func (a *API) meta(w http.ResponseWriter, r *http.Request) {
+	respond(w, 200, map[string]any{
+		"product":         "TongYu",
+		"productEn":       "KeenChat",
+		"edition":         a.cfg.Edition,
+		"version":         version,
+		"time":            time.Now().UTC(),
+		"aiEnabled":       a.ai.Available(),
+		"telegramEnabled": a.telegram.DefaultEnabled(),
+		"checkoutEnabled": a.checkout.Enabled(),
+		"proSourceUrl":    a.cfg.Checkout.ProSourceURL,
+		"storageMode":     a.cfg.Storage.Driver,
+		"embed": map[string]any{
+			"widgetJs": a.cfg.PublicBaseURL + "/widget.js",
+			"h5Prefix": a.cfg.PublicBaseURL + "/h5/",
+			"openApi":  a.cfg.PublicBaseURL + "/api/v1/open/",
+		},
+	})
+}
+
+// version is overridden at build time with -ldflags.
+var version = "0.1.0-dev"
+
+func init() {
+	if value := os.Getenv("TONGYU_VERSION"); value != "" {
+		version = value
+	}
+}
+
+// newID is a small helper that keeps handler code readable.
+func newID() uuid.UUID { return uuid.New() }

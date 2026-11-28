@@ -1,0 +1,1166 @@
+import 'dart:async';
+
+import 'package:tongyu_agent_console/src/ui/platform_support.dart';
+import 'package:tongyu_agent_console/src/ui/workspace_layout.dart';
+import 'pwa_panel.dart';
+import 'package:tongyu_agent_console/src/util/message_alert_stub.dart'
+    if (dart.library.html) 'package:tongyu_agent_console/src/util/message_alert_web.dart';
+import 'package:flutter/material.dart';
+import 'package:tongyu_agent_console/src/ui/desk_notice.dart';
+
+import 'package:tongyu_agent_console/src/api/api_exception.dart';
+import 'package:tongyu_agent_console/src/state/session_controller.dart';
+import 'package:tongyu_agent_console/src/state/workbench_controller.dart';
+import 'package:tongyu_agent_console/src/util/app_platform.dart';
+import 'package:tongyu_agent_console/src/util/app_update.dart';
+import 'package:tongyu_agent_console/src/util/website.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+/// Account and connection settings.
+///
+/// The ordering follows what an agent actually does here: check who they are
+/// signed in as, switch their own presence, occasionally change a password, and
+/// only then look at connection details. The server address is shown but not
+/// editable — changing it is a sign-out, and the login screen is where that
+/// belongs.
+class SettingsPage extends StatefulWidget {
+  const SettingsPage({
+    super.key,
+    required this.session,
+    this.workbench,
+    this.themeMode = ThemeMode.system,
+    this.onThemeModeChanged,
+  });
+
+  final SessionController session;
+
+  /// 可选：用于「测试弹窗提醒」。测试环境不传时该按钮不显示。
+  final WorkbenchController? workbench;
+
+  /// The app-wide brightness choice. Owned by the root widget, not by this
+  /// screen, because the setting has to survive a sign-out: the login form is
+  /// the first thing a dark-mode agent sees.
+  final ThemeMode themeMode;
+
+  /// Null when the host does not offer a choice (tests, embedded builds); the
+  /// appearance section then renders read-only text instead of a selector.
+  final ValueChanged<ThemeMode>? onThemeModeChanged;
+
+  @override
+  State<SettingsPage> createState() => _SettingsPageState();
+}
+
+class _SettingsPageState extends State<SettingsPage> {
+  final _displayName = TextEditingController();
+  final _currentPassword = TextEditingController();
+  final _newPassword = TextEditingController();
+  final _confirmPassword = TextEditingController();
+
+  int _settingsTab = 0;
+  bool _settingPresence = false;
+  bool _savingName = false;
+  bool _savingPassword = false;
+  bool _checkingUpdate = false;
+  String _versionLabel = '读取中…';
+  String? _nameError;
+  String? _passwordError;
+  bool _obscureCurrent = true;
+  bool _obscureNew = true;
+  bool _obscureConfirm = true;
+
+  InputDecoration _field(
+    String label, {
+    Widget? suffixIcon,
+    String? helperText,
+    IconData? prefixIcon,
+  }) =>
+      InputDecoration(
+        labelText: label,
+        helperText: helperText,
+        helperMaxLines: 2,
+        floatingLabelBehavior: FloatingLabelBehavior.always,
+        filled: true,
+        fillColor:
+            Theme.of(context).colorScheme.surfaceContainerHighest.withAlpha(45),
+        contentPadding:
+            const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+        prefixIcon: prefixIcon == null ? null : Icon(prefixIcon, size: 18),
+        suffixIcon: suffixIcon,
+      );
+
+  @override
+  void initState() {
+    super.initState();
+    _displayName.text = widget.session.agent?.displayName ?? '';
+    unawaited(_loadVersionLabel());
+  }
+
+  Future<void> _loadVersionLabel() async {
+    final label = await localAppVersionLabel();
+    if (mounted) setState(() => _versionLabel = label);
+  }
+
+  Future<void> _checkAndroidUpdate() async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      await promptAndroidAppUpdateIfNeeded(
+        context,
+        serverBase: widget.session.api.server,
+        manual: true,
+      );
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _displayName.dispose();
+    _currentPassword.dispose();
+    _newPassword.dispose();
+    _confirmPassword.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveName() async {
+    final name = _displayName.text.trim();
+    if (name.isEmpty) {
+      setState(() => _nameError = '显示名称不能为空');
+      return;
+    }
+    setState(() {
+      _savingName = true;
+      _nameError = null;
+    });
+    try {
+      await widget.session.api.updateProfile(name);
+      await widget.session.refreshProfile();
+      if (!mounted) {
+        return;
+      }
+      _toast('显示名称已更新');
+    } on ApiException catch (failure) {
+      if (mounted) {
+        setState(() => _nameError = failure.message);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _savingName = false);
+      }
+    }
+  }
+
+  Future<void> _savePassword() async {
+    final current = _currentPassword.text;
+    final next = _newPassword.text;
+    if (current.isEmpty || next.isEmpty) {
+      setState(() => _passwordError = '请填写当前密码与新密码');
+      return;
+    }
+    if (next.length < 8) {
+      // Matches the server's own floor; failing here saves a round trip.
+      setState(() => _passwordError = '新密码至少 8 位');
+      return;
+    }
+    if (next == current) {
+      setState(() => _passwordError = '新密码不能与当前密码相同');
+      return;
+    }
+    if (next != _confirmPassword.text) {
+      setState(() => _passwordError = '两次输入的新密码不一致');
+      return;
+    }
+    final confirmed = await _confirm(
+      title: '修改密码',
+      message: '修改后，这个账号在所有设备上的登录都会立即结束，包括当前这台。'
+          '你需要用新密码重新登录，接待状态会变为离线。',
+      confirmLabel: '确认修改',
+    );
+    if (!confirmed || !mounted) return;
+    setState(() {
+      _savingPassword = true;
+      _passwordError = null;
+    });
+    try {
+      await widget.session.api.changePassword(
+        currentPassword: current,
+        newPassword: next,
+      );
+      if (!mounted) {
+        return;
+      }
+      _currentPassword.clear();
+      _newPassword.clear();
+      _confirmPassword.clear();
+      // 服务端已作废全部会话。这里再清本机登录，避免停在一张已失效的页面上。
+      await widget.session.logout();
+    } on ApiException catch (failure) {
+      if (mounted) {
+        setState(() => _passwordError = failure.message);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _savingPassword = false);
+      }
+    }
+  }
+
+  Widget _passwordField({
+    required TextEditingController controller,
+    required String label,
+    required bool obscure,
+    required VoidCallback onToggle,
+    String? helperText,
+    List<String>? autofillHints,
+    TextInputAction action = TextInputAction.next,
+    ValueChanged<String>? onSubmitted,
+  }) {
+    return TextField(
+      controller: controller,
+      enabled: !_savingPassword,
+      obscureText: obscure,
+      autocorrect: false,
+      enableSuggestions: false,
+      autofillHints: autofillHints,
+      textInputAction: action,
+      keyboardType: TextInputType.visiblePassword,
+      onSubmitted: onSubmitted,
+      decoration: _field(
+        label,
+        helperText: helperText,
+        prefixIcon: Icons.lock_outline,
+        suffixIcon: IconButton(
+          tooltip: obscure ? '显示此密码' : '隐藏此密码',
+          icon: Icon(
+            obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+          ),
+          onPressed: _savingPassword ? null : onToggle,
+        ),
+      ),
+    );
+  }
+
+  void _toast(String message) {
+    showDeskNotice(context, message);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      backgroundColor: Colors.transparent,
+      appBar: const WorkspaceAppBar(
+          title: '个人设置',
+          description: '管理你的工作状态、个人资料与外观',
+          icon: Icons.settings_outlined),
+      body: ListenableBuilder(
+        listenable: widget.session,
+        builder: (context, _) {
+          final session = widget.session;
+          final agent = session.agent;
+          final sections = <String, Widget>{
+            'account': _Section(
+              title: '个人资料',
+              children: <Widget>[
+                _InfoRow(label: '登录用户名', value: agent?.email ?? '—'),
+                _InfoRow(label: '企业', value: session.tenant?.name ?? '—'),
+                _InfoRow(label: '角色', value: _roleLabel(agent?.role ?? '')),
+                Material(
+                  color: Colors.transparent,
+                  child: ExpansionTile(
+                      tilePadding: EdgeInsets.zero,
+                      title: const Text('查看企业与连接信息',
+                          style: TextStyle(fontSize: 13)),
+                      children: [
+                        _InfoRow(
+                            label: '企业标识', value: session.tenant?.slug ?? '—'),
+                        _InfoRow(
+                            label: '企业 ID', value: session.tenant?.id ?? '—'),
+                        _InfoRow(label: '服务器', value: session.serverHint),
+                      ]),
+                ),
+              ],
+            ),
+            'presence': _Section(
+              title: '我的状态',
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: SegmentedButton<String>(
+                    showSelectedIcon: false,
+                    segments: const <ButtonSegment<String>>[
+                      ButtonSegment<String>(
+                        value: 'ONLINE',
+                        label: Text('在线'),
+                        icon: Icon(Icons.check_circle_outline, size: 16),
+                      ),
+                      ButtonSegment<String>(
+                        value: 'AWAY',
+                        label: Text('离开'),
+                        icon: Icon(Icons.schedule_outlined, size: 16),
+                      ),
+                      ButtonSegment<String>(
+                        value: 'OFFLINE',
+                        label: Text('离线'),
+                        icon: Icon(Icons.do_not_disturb_on_outlined, size: 16),
+                      ),
+                    ],
+                    selected: <String>{agent?.presence ?? 'ONLINE'},
+                    onSelectionChanged: _settingPresence
+                        ? null
+                        : (selection) => _setPresence(selection.first),
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  _presenceHint(session),
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+            'name': _Section(
+              title: '显示名称',
+              children: <Widget>[
+                TextField(
+                  controller: _displayName,
+                  enabled: !_savingName,
+                  decoration: _field('客户与同事看到的名字'),
+                ),
+                if (_nameError != null) _ErrorText(_nameError!),
+                const SizedBox(height: 10),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FilledButton.tonal(
+                    onPressed: _savingName ? null : _saveName,
+                    child: _savingName
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Text('保存名称'),
+                  ),
+                ),
+              ],
+            ),
+            'password': _Section(
+              title: '修改密码',
+              children: <Widget>[
+                const _SecurityNote(
+                  icon: Icons.shield_outlined,
+                  message: '修改后，这个账号在所有设备上的登录都会立即结束，包括当前这台。'
+                      '你需要用新密码重新登录，接待状态会变为离线。',
+                ),
+                AutofillGroup(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _passwordField(
+                        controller: _currentPassword,
+                        label: '当前密码',
+                        obscure: _obscureCurrent,
+                        autofillHints: const [AutofillHints.password],
+                        onToggle: () =>
+                            setState(() => _obscureCurrent = !_obscureCurrent),
+                      ),
+                      const SizedBox(height: 10),
+                      _passwordField(
+                        controller: _newPassword,
+                        label: '新密码',
+                        helperText: '至少 8 位，且不能与当前密码相同',
+                        obscure: _obscureNew,
+                        autofillHints: const [AutofillHints.newPassword],
+                        onToggle: () =>
+                            setState(() => _obscureNew = !_obscureNew),
+                      ),
+                      const SizedBox(height: 10),
+                      _passwordField(
+                        controller: _confirmPassword,
+                        label: '确认新密码',
+                        obscure: _obscureConfirm,
+                        autofillHints: const [AutofillHints.newPassword],
+                        action: TextInputAction.done,
+                        onSubmitted: (_) {
+                          if (!_savingPassword) _savePassword();
+                        },
+                        onToggle: () =>
+                            setState(() => _obscureConfirm = !_obscureConfirm),
+                      ),
+                    ],
+                  ),
+                ),
+                if (_passwordError != null) _ErrorText(_passwordError!),
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FilledButton.icon(
+                    onPressed: _savingPassword ? null : _savePassword,
+                    icon: _savingPassword
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.lock_reset, size: 18),
+                    label: Text(_savingPassword ? '正在修改…' : '修改密码并重新登录'),
+                  ),
+                ),
+              ],
+            ),
+            'inboxes': _Section(
+              title: '我的客服入口',
+              children: <Widget>[
+                if (session.inboxes.isEmpty)
+                  Text(
+                    '暂无已加入的客服入口',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                for (final inbox in session.inboxes)
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    leading: Icon(
+                      inbox.aiEnabled
+                          ? Icons.smart_toy_outlined
+                          : Icons.inbox_outlined,
+                      size: 18,
+                    ),
+                    title: Text(inbox.name),
+                    subtitle: Text(
+                      '标识 ${inbox.publicKey}'
+                      '${inbox.autoAssign ? (inbox.autoAccept ? ' · 自动分配并接单' : ' · 自动分配（仍需点接单）') : ' · 人工领取'}'
+                      '${inbox.aiEnabled ? ' · AI 已开启' : ''}',
+                    ),
+                  ),
+                if (session.agent?.role == 'SUPERVISOR')
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      '要改「分配后自动接单」：打开「企业管理 → 客服入口」，点对应入口编辑。',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  )
+                else
+                  Padding(
+                    padding: const EdgeInsets.only(top: 6),
+                    child: Text(
+                      '「分配后自动接单」由企业主管在「企业管理 → 客服入口」中配置。',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            'appearance': _Section(
+              title: '外观',
+              children: <Widget>[
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    '当前为浅色模式',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            'signout': _Section(
+              title: '本次登录',
+              children: <Widget>[
+                _InfoRow(label: '登录账号', value: agent?.email ?? '—'),
+                _InfoRow(label: '企业', value: session.tenant?.name ?? '—'),
+                _InfoRow(label: '角色', value: _roleLabel(agent?.role ?? '')),
+                const _SecurityNote(
+                  icon: Icons.logout,
+                  danger: true,
+                  message: '退出只结束本机这次登录，其他设备不受影响。'
+                      '接待状态会变为离线，未结束的会话仍保留。再次进入需要重新输入密码。',
+                ),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FilledButton.icon(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: theme.colorScheme.error,
+                      foregroundColor: theme.colorScheme.onError,
+                    ),
+                    onPressed: _confirmSignOut,
+                    icon: const Icon(Icons.logout, size: 18),
+                    label: const Text('退出登录'),
+                  ),
+                ),
+              ],
+            ),
+            'notifications': messageAlertSettings(
+                api: widget.session.api,
+                onTestInAppPush: widget.workbench == null
+                    ? null
+                    : () => widget.workbench!.previewInAppPush()),
+            'version': _VersionCard(
+              versionLabel: _versionLabel,
+              checking: _checkingUpdate,
+              showAndroidCheck: runningOnAndroid,
+              onCheckUpdate: _checkAndroidUpdate,
+              onOpenDownloads: () async {
+                if (canOpenWebsite) {
+                  openDownloads();
+                  return;
+                }
+                final uri =
+                    Uri.parse(widget.session.api.server).resolve('/downloads/');
+                await launchUrl(uri, mode: LaunchMode.externalApplication);
+              },
+            ),
+            'support': _Section(
+              title: '帮助与支持',
+              children: <Widget>[
+                const Text(
+                  '账号停用和重置密码，请先联系本企业客服主管。席位、套餐，或主管自己无法处理的问题，联系通语技术支持。',
+                ),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: OutlinedButton.icon(
+                    onPressed: () => openPlatformSupport(
+                      context,
+                      origin: session.api.server,
+                      displayName: supportVisitorLabel(
+                        tenantName: session.tenant?.name ?? '',
+                        role: agent?.role ?? '',
+                        displayName: agent?.displayName ?? '',
+                      ),
+                      subject: '工作台帮助',
+                    ),
+                    icon: const Icon(Icons.headset_mic_outlined, size: 18),
+                    label: const Text('联系通语技术支持'),
+                  ),
+                ),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton(
+                    onPressed: () async {
+                      final origin = resolveSupportOrigin(session.api.server);
+                      if (origin.isEmpty) return;
+                      final help = Uri.parse(
+                          '${origin.replaceAll(RegExp(r'/+$'), '')}/website/help.html');
+                      await launchUrl(help,
+                          mode: LaunchMode.externalApplication);
+                    },
+                    child: const Text('查看帮助文档'),
+                  ),
+                ),
+              ],
+            ),
+          };
+          final groups = <List<String>>[
+            ['account', 'name', 'inboxes'],
+            ['presence'],
+            ['signout', 'password'],
+            ['appearance', 'notifications', 'version'],
+            ['support'],
+          ];
+          const labels = ['个人资料', '接待状态', '账号安全', '外观与通知', '帮助与支持'];
+          const icons = [
+            Icons.person_outline,
+            Icons.support_agent,
+            Icons.lock_outline,
+            Icons.tune,
+            Icons.headset_mic_outlined,
+          ];
+          return LayoutBuilder(builder: (context, c) {
+            final compact = c.maxWidth < 800;
+            final navigation = Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(6, 2, 6, 12),
+                    child: Row(children: [
+                      Container(
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.primary.withOpacity(.09),
+                          borderRadius: BorderRadius.circular(9),
+                        ),
+                        alignment: Alignment.center,
+                        child: Text(
+                          (agent?.displayName.isNotEmpty == true
+                                  ? agent!.displayName
+                                  : '我')
+                              .characters
+                              .first,
+                          style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w700,
+                              color: theme.colorScheme.primary),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(agent?.displayName ?? '个人设置',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600)),
+                              Text(_roleLabel(agent?.role ?? ''),
+                                  style: TextStyle(
+                                      fontSize: 11.5,
+                                      color:
+                                          theme.colorScheme.onSurfaceVariant)),
+                            ]),
+                      ),
+                    ]),
+                  ),
+                  for (var i = 0; i < labels.length; i++)
+                    _SettingsNavItem(
+                      icon: icons[i],
+                      label: labels[i],
+                      selected: _settingsTab == i,
+                      onTap: () => setState(() => _settingsTab = i),
+                    ),
+                ]);
+            final content = ListView(
+                key: ValueKey(_settingsTab),
+                padding: EdgeInsets.fromLTRB(compact ? 14 : 22,
+                    compact ? 12 : 16, compact ? 14 : 22, 32),
+                children: [
+                  if (!compact) ...[
+                    Row(children: [
+                      Container(
+                        width: 30,
+                        height: 30,
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.primary.withOpacity(.08),
+                          borderRadius: BorderRadius.circular(8),
+                        ),
+                        child: Icon(icons[_settingsTab],
+                            size: 16, color: theme.colorScheme.primary),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(labels[_settingsTab],
+                                style: theme.textTheme.titleMedium
+                                    ?.copyWith(fontSize: 16)),
+                            const SizedBox(height: 2),
+                            Text(
+                                [
+                                  '设置客户看到的名字，查看所属企业与客服入口',
+                                  '选择是否接收新的会话分配',
+                                  '退出只结束本机登录；修改密码会结束所有设备的登录',
+                                  '按你的工作习惯设置界面与提醒',
+                                  '账号问题先找本企业客服主管，其余联系通语技术支持',
+                                ][_settingsTab],
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                    color: theme.colorScheme.onSurfaceVariant)),
+                          ],
+                        ),
+                      ),
+                    ]),
+                    const SizedBox(height: 14),
+                  ],
+                  if (_settingsTab == 3)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child:
+                          PwaPanel(api: widget.session.api, settingsOnly: true),
+                    ),
+                  for (final i in groups[_settingsTab])
+                    Padding(
+                        padding: const EdgeInsets.only(bottom: 12),
+                        child: sections[i]!),
+                  const SizedBox(height: 4),
+                  Text('通语工作台 · 协议版本 v1',
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.outline, fontSize: 11)),
+                ]);
+            if (compact)
+              return Column(children: [
+                Container(
+                  width: double.infinity,
+                  color: theme.colorScheme.surface,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    child: Row(children: [
+                      for (var i = 0; i < labels.length; i++) ...[
+                        if (i > 0) const SizedBox(width: 6),
+                        _SettingsTabChip(
+                          icon: icons[i],
+                          label: labels[i],
+                          selected: _settingsTab == i,
+                          onTap: () => setState(() => _settingsTab = i),
+                        ),
+                      ]
+                    ]),
+                  ),
+                ),
+                Expanded(child: content)
+              ]);
+            return Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Container(
+                      width: 216,
+                      decoration: BoxDecoration(
+                        color: theme.colorScheme.surface,
+                        border: Border(
+                            right: BorderSide(
+                                color: theme.colorScheme.outlineVariant)),
+                      ),
+                      child: SingleChildScrollView(
+                          padding: const EdgeInsets.fromLTRB(12, 16, 12, 16),
+                          child: navigation)),
+                  Expanded(
+                      child: Align(
+                          alignment: Alignment.topLeft,
+                          child: ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 880),
+                              child: content)))
+                ]);
+          });
+        },
+      ),
+    );
+  }
+
+  Future<void> _setPresence(String value) async {
+    setState(() => _settingPresence = true);
+    try {
+      await widget.session.setPresence(value);
+    } catch (e) {
+      if (mounted) _toast('更新状态失败：$e');
+    } finally {
+      if (mounted) setState(() => _settingPresence = false);
+    }
+  }
+
+  Future<bool> _confirm({
+    required String title,
+    required String message,
+    required String confirmLabel,
+    bool destructive = false,
+  }) async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (context) {
+        final scheme = Theme.of(context).colorScheme;
+        return AlertDialog(
+          title: Text(title),
+          content: Text(message),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              style: destructive
+                  ? FilledButton.styleFrom(
+                      backgroundColor: scheme.error,
+                      foregroundColor: scheme.onError,
+                    )
+                  : null,
+              onPressed: () => Navigator.of(context).pop(true),
+              child: Text(confirmLabel),
+            ),
+          ],
+        );
+      },
+    );
+    return result == true;
+  }
+
+  Future<void> _confirmSignOut() async {
+    final confirmed = await _confirm(
+      title: '退出登录',
+      message: '只结束本机这次登录，其他设备保持登录。'
+          '你的接待状态会变为离线，未结束的会话仍保留在服务端。',
+      confirmLabel: '退出登录',
+      destructive: true,
+    );
+    if (confirmed) {
+      await widget.session.logout();
+    }
+  }
+
+  /// 按已加入入口的 autoAccept 说明当前是否还要点「开始接待」。
+  String _presenceHint(SessionController session) {
+    final inboxes = session.inboxes;
+    if (inboxes.isEmpty) {
+      return '在线时可被分配新会话。离开或离线后不再自动分配，已接待的会话保留。';
+    }
+    final allAutoAccept =
+        inboxes.every((inbox) => inbox.autoAssign && inbox.autoAccept);
+    if (allAutoAccept) {
+      return '在线时系统会自动分单；打开待接待会话也会自动接入，可直接回复。离开或离线后不再自动分配，已接待的会话保留。';
+    }
+    return '在线时可收到新会话分配；若入口未开「分配后自动接单」，打开会话后仍需点一次接单。离开或离线后不再自动分配，已接待的会话保留。';
+  }
+
+  static String _roleLabel(String role) => switch (role) {
+        'SUPERVISOR' => '客服主管',
+        'AGENT' => '客服坐席',
+        _ => role.isEmpty ? '—' : role,
+      };
+}
+
+class _Section extends StatelessWidget {
+  const _Section({required this.title, required this.children});
+
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(builder: (context, c) {
+      final compact = c.maxWidth < 600;
+      final theme = Theme.of(context);
+      final scheme = theme.colorScheme;
+      if (compact) {
+        return Container(
+          decoration: BoxDecoration(
+            color: scheme.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(color: scheme.outlineVariant.withOpacity(0.8)),
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w700,
+                  color: scheme.primary,
+                  letterSpacing: 0.3,
+                ),
+              ),
+              const SizedBox(height: 10),
+              for (var i = 0; i < children.length; i++) ...[
+                if (i > 0) const SizedBox(height: 12),
+                children[i],
+              ],
+            ],
+          ),
+        );
+      }
+      return WorkspaceCard(
+        title: title,
+        padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            for (var i = 0; i < children.length; i++) ...[
+              if (i > 0) const SizedBox(height: 10),
+              children[i],
+            ],
+          ],
+        ),
+      );
+    });
+  }
+}
+
+class _InfoRow extends StatelessWidget {
+  const _InfoRow({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          SizedBox(
+            width: 88,
+            child: Text(
+              label,
+              style: theme.textTheme.labelSmall?.copyWith(
+                fontSize: 11.5,
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+          Expanded(
+            child: SelectableText(
+              value.isEmpty ? '—' : value,
+              style: theme.textTheme.bodySmall?.copyWith(fontSize: 12.5),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 设置页左侧导航项：选中时浅蓝底 + 左侧 2px 主色指示条。
+class _SettingsNavItem extends StatelessWidget {
+  const _SettingsNavItem({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: Material(
+        color: selected ? scheme.primary.withOpacity(.07) : Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(8),
+          onTap: onTap,
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(8),
+              border: Border(
+                left: BorderSide(
+                  width: 2.4,
+                  color: selected ? scheme.primary : Colors.transparent,
+                ),
+              ),
+            ),
+            child: Row(children: [
+              Icon(icon,
+                  size: 17,
+                  color: selected ? scheme.primary : scheme.onSurfaceVariant),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Text(label,
+                    style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight:
+                            selected ? FontWeight.w600 : FontWeight.w400,
+                        color: selected ? scheme.primary : scheme.onSurface)),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 窄屏设置页顶部的分段切换。
+class _SettingsTabChip extends StatelessWidget {
+  const _SettingsTabChip({
+    required this.icon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Material(
+      color: selected ? scheme.primary.withOpacity(.08) : Colors.transparent,
+      borderRadius: BorderRadius.circular(8),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(8),
+        onTap: onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+                color: selected
+                    ? scheme.primary.withOpacity(.28)
+                    : scheme.outlineVariant),
+          ),
+          child: Row(mainAxisSize: MainAxisSize.min, children: [
+            Icon(icon,
+                size: 15,
+                color: selected ? scheme.primary : scheme.onSurfaceVariant),
+            const SizedBox(width: 6),
+            Text(label,
+                style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+                    color: selected ? scheme.primary : scheme.onSurface)),
+          ]),
+        ),
+      ),
+    );
+  }
+}
+
+class _VersionCard extends StatelessWidget {
+  const _VersionCard({
+    required this.versionLabel,
+    required this.checking,
+    required this.showAndroidCheck,
+    required this.onCheckUpdate,
+    required this.onOpenDownloads,
+  });
+
+  final String versionLabel;
+  final bool checking;
+  final bool showAndroidCheck;
+  final VoidCallback onCheckUpdate;
+  final Future<void> Function() onOpenDownloads;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
+      decoration: BoxDecoration(
+        color: theme.colorScheme.surface,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: theme.colorScheme.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.info_outline_rounded,
+                  size: 18, color: theme.colorScheme.primary),
+              const SizedBox(width: 8),
+              Text('应用版本',
+                  style: theme.textTheme.titleSmall
+                      ?.copyWith(fontWeight: FontWeight.w600)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(
+            '当前版本 $versionLabel',
+            style: theme.textTheme.bodyMedium,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            showAndroidCheck
+                ? '安卓安装包会对照服务器发行清单检查更新；有新版本时在应用内下载，完成后打开系统安装。已下载但未安装时，下次进入会直接提示安装。'
+                : '网页有新版本时会提示立即更新。手机和电脑都不能选稍后。',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              if (showAndroidCheck)
+                FilledButton.tonalIcon(
+                  onPressed: checking ? null : onCheckUpdate,
+                  icon: checking
+                      ? const SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.system_update_rounded, size: 16),
+                  label: Text(checking ? '检查中…' : '检查更新'),
+                ),
+              OutlinedButton.icon(
+                onPressed: () => unawaited(onOpenDownloads()),
+                icon: const Icon(Icons.download_outlined, size: 16),
+                label: const Text('打开下载页'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SecurityNote extends StatelessWidget {
+  const _SecurityNote({
+    required this.icon,
+    required this.message,
+    this.danger = false,
+  });
+
+  final IconData icon;
+  final String message;
+  final bool danger;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final tone = danger ? scheme.error : scheme.primary;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+      decoration: BoxDecoration(
+        color: tone.withOpacity(.07),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: tone.withOpacity(.22)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 18, color: tone),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                    height: 1.45,
+                    color: scheme.onSurface,
+                  ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ErrorText extends StatelessWidget {
+  const _ErrorText(this.message);
+
+  final String message;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 8),
+      child: Text(
+        message,
+        style: theme.textTheme.labelSmall?.copyWith(
+          color: theme.colorScheme.error,
+        ),
+      ),
+    );
+  }
+}
